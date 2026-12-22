@@ -360,7 +360,11 @@ def _read_ytdlp_meta(path: str) -> dict[str, str]:
 
 
 async def _ytdlp_fetch(
-    url: str, item: int | None = None, platform: str = "", max_minutes: int = 0
+    url: str,
+    item: int | None = None,
+    platform: str = "",
+    max_minutes: int = 0,
+    fmt: str | None = None,
 ) -> tuple[tuple[str, bytes] | None, str, dict[str, str]]:
     """Последний рубеж: yt-dlp напрямую с платформы (без авторизации).
 
@@ -396,6 +400,12 @@ async def _ytdlp_fetch(
             ]
             if yt_hls:
                 cmd += ["--concurrent-fragments", "16"]
+            # Формат. Instagram: сначала готовый файл «видео+звук» (h264+aac,
+            # тот же, что отдают фиксеры) — без склейки DASH-дорожек, на которой
+            # звук иногда теряется, и без перекодирования vp9; DASH — запасной.
+            sel = fmt or ("b/bv*+ba" if platform == "instagram" else None)
+            if sel:
+                cmd += ["-f", sel]
             if max_minutes > 0:
                 # yt-dlp тихо пропускает ролик: rc=0, файла нет, stderr пуст
                 cmd += ["--match-filters", f"duration<={max_minutes * 60} & !is_live"]
@@ -521,6 +531,48 @@ async def _run(cmd: list[str]) -> tuple[int, bytes]:
     )
     out, _ = await proc.communicate()
     return proc.returncode or 0, out or b""
+
+
+async def _has_audio(data: bytes) -> bool:
+    """Есть ли в файле звуковая дорожка. При ошибке ffprobe — считаем, что есть
+    (чтобы не запускать лишние перекачки из-за сбоя проверки)."""
+    try:
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            src = os.path.join(td, "a.mp4")
+            with open(src, "wb") as f:
+                f.write(data)
+            rc, out = await _run(
+                ["ffprobe", "-v", "error", "-select_streams", "a",
+                 "-show_entries", "stream=codec_name", "-of", "csv=p=0", src]
+            )
+            return rc != 0 or bool(out.strip())
+    except Exception as e:  # noqa: BLE001
+        log.warning("Проверка звука не удалась: %s", e)
+        return True
+
+
+async def _ensure_audio(
+    fixed: FixedLink, media: tuple[str, bytes]
+) -> tuple[str, bytes]:
+    """Видео пришло без звуковой дорожки — пробуем достать вариант со звуком.
+
+    Бывает, когда платформа отдала только видеодорожку DASH (звук лежит
+    отдельно). Если звука нет ни в одном варианте — ролик и правда немой,
+    возвращаем что было."""
+    if media[0] != "video" or fixed.platform == "youtube":
+        return media
+    if await _has_audio(media[1]):
+        return media
+    log.warning("Видео без звуковой дорожки: %s — ищу вариант со звуком", fixed.original)
+    for sel in ("bv*+ba", "b"):
+        alt, _, _ = await _ytdlp_fetch(
+            fixed.original, fixed.item, fixed.platform, 0, fmt=sel
+        )
+        if alt is not None and await _has_audio(alt[1]):
+            log.info("Нашёл вариант со звуком (формат %s)", sel)
+            return alt
+    log.info("Вариантов со звуком нет — похоже, ролик немой: %s", fixed.original)
+    return media
 
 
 async def _prepare_video(data: bytes) -> tuple[bytes, dict, bytes | None]:
@@ -960,6 +1012,8 @@ async def on_message(message: Message, bot: Bot) -> None:
                     )
                 if yt_media is not None:
                     media = yt_media  # видео побеждает фото
+            if media is not None:
+                media = await _ensure_audio(fixed, media)
             if media is None and status == "skipped":
                 # Длинный ролик/стрим YouTube в группе: оставляем как есть —
                 # Telegram покажет своё превью, нам добавить нечего
