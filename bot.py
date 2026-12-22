@@ -359,12 +359,20 @@ def _read_ytdlp_meta(path: str) -> dict[str, str]:
     return {"title": title, "author": "" if author == "NA" else author}
 
 
+# Сетевые сбои yt-dlp, после которых стоит повторить (другим маршрутом)
+_TRANSIENT_MARKERS = (
+    "connection reset", "timed out", "timeout", "unable to download webpage",
+    "connection aborted", "remote end closed", "http error 5", "temporary failure",
+)
+
+
 async def _ytdlp_fetch(
     url: str,
     item: int | None = None,
     platform: str = "",
     max_minutes: int = 0,
     fmt: str | None = None,
+    alt_route: bool = False,
 ) -> tuple[tuple[str, bytes] | None, str, dict[str, str]]:
     """Последний рубеж: yt-dlp напрямую с платформы (без авторизации).
 
@@ -381,6 +389,10 @@ async def _ytdlp_fetch(
     автор ролика по данным yt-dlp (для подписи, когда фиксеры их не дают).
     """
     proxy = _YT_PROXY if platform == "youtube" else PROXY_URL
+    # alt_route: повтор после сетевого сбоя идёт другим путём — через
+    # медиа-прокси (GW-09) вместо прямого; оба пути до Instagram нестабильны
+    if alt_route and platform != "youtube" and MEDIA_PROXY_URL:
+        proxy = MEDIA_PROXY_URL
     # HLS + параллельные фрагменты — костыль против троттлинга DASH через
     # домашний каскад; с отдельным YouTube-прокси DASH качается за секунды
     yt_hls = platform == "youtube" and not os.getenv("YOUTUBE_PROXY_URL")
@@ -458,7 +470,7 @@ async def _ytdlp_fetch(
                 return None, "restricted", {}
             # 403 от googlevideo — транзиентный (ссылка на CDN «протухла»
             # или не совпала привязка), повторная выдача обычно проходит
-            if "403" in err_text:
+            if "403" in err_text or any(m in err_text for m in _TRANSIENT_MARKERS):
                 return None, "retry", {}
             return None, "fail", {}
     except Exception as e:  # noqa: BLE001
@@ -1003,12 +1015,13 @@ async def on_message(message: Message, bot: Bot) -> None:
                 )
                 if yt_media is None and status == "retry":
                     await asyncio.sleep(3)
-                    log.info("yt-dlp: повтор после 403")
+                    log.info("yt-dlp: повтор после сбоя (другим маршрутом)")
                     yt_media, status, yt_meta = await _ytdlp_fetch(
                         fixed.original,
                         fixed.item,
                         fixed.platform,
                         yt_max_min if fixed.platform == "youtube" else 0,
+                        alt_route=True,
                     )
                 if yt_media is not None:
                     media = yt_media  # видео побеждает фото
