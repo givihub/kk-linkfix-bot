@@ -100,11 +100,22 @@ _YT_GROUP_MODE = os.getenv("YT_GROUP_MODE", "shorts").strip().lower()
 _YT_GROUP_MAX_MIN = int(os.getenv("YT_GROUP_MAX_MIN", "30"))
 
 
+# Маршрут для YouTube: напрямую (через домашний каскад) или через прокси.
+# С декабря 2026 YouTube с GW-09 (Москва) недоступен, а в сентябре, наоборот,
+# был быстрее каскада — поэтому бот запоминает, какой путь сработал последним,
+# и при сбое пробует второй.
+_YT_USE_PROXY = False
+
+
+def _yt_route(alt: bool = False) -> str | None:
+    return _YT_PROXY if (_YT_USE_PROXY != alt) else PROXY_URL
+
+
 def _proxy_for(url: str) -> str | None:
     """Прокси для yt-dlp по адресу: YouTube — свой, остальное — общий."""
     host = urlsplit(url).netloc.lower()
     if host.endswith(("youtube.com", "youtu.be")):
-        return _YT_PROXY
+        return _yt_route()
     return PROXY_URL
 
 # Режим тишины: с QUIET_FROM до QUIET_TO часов (по QUIET_TZ) сообщения без звука
@@ -363,6 +374,7 @@ def _read_ytdlp_meta(path: str) -> dict[str, str]:
 _TRANSIENT_MARKERS = (
     "connection reset", "timed out", "timeout", "unable to download webpage",
     "connection aborted", "remote end closed", "http error 5", "temporary failure",
+    "eof occurred", "unable to download api page", "ssl:", "unable to download video data",
 )
 
 
@@ -388,14 +400,14 @@ async def _ytdlp_fetch(
     повторить) | "fail"; meta — название и
     автор ролика по данным yt-dlp (для подписи, когда фиксеры их не дают).
     """
-    proxy = _YT_PROXY if platform == "youtube" else PROXY_URL
+    proxy = _yt_route(alt_route) if platform == "youtube" else PROXY_URL
     # alt_route: повтор после сетевого сбоя идёт другим путём — через
     # медиа-прокси (GW-09) вместо прямого; оба пути до Instagram нестабильны
     if alt_route and platform != "youtube" and MEDIA_PROXY_URL:
         proxy = MEDIA_PROXY_URL
     # HLS + параллельные фрагменты — костыль против троттлинга DASH через
     # домашний каскад; с отдельным YouTube-прокси DASH качается за секунды
-    yt_hls = platform == "youtube" and not os.getenv("YOUTUBE_PROXY_URL")
+    yt_hls = platform == "youtube" and not proxy
     try:
         with tempfile.TemporaryDirectory(dir="/tmp") as td:
             # playlist_index: для каруселей — номер слайда, для одиночных — 0
@@ -459,6 +471,13 @@ async def _ytdlp_fetch(
                 with open(os.path.join(td, files[0]), "rb") as f:
                     data = f.read()
                 log.info("yt-dlp: видео добыто напрямую (%d КБ, %s)", len(data) // 1024, files[0])
+                if platform == "youtube" and alt_route and _YT_PROXY != PROXY_URL:
+                    global _YT_USE_PROXY
+                    _YT_USE_PROXY = not _YT_USE_PROXY
+                    log.info(
+                        "YouTube: основной маршрут теперь — %s",
+                        "прокси" if _YT_USE_PROXY else "напрямую",
+                    )
                 return ("video", data), "ok", _read_ytdlp_meta(meta_path)
             err_text = (err or b"").decode("utf-8", "ignore").lower()
             if max_minutes > 0 and proc.returncode == 0 and not err_text.strip():
@@ -821,8 +840,8 @@ async def _expand_playlist(url: str) -> list[str]:
     """Первые 10 роликов плейлиста YouTube (только для лички)."""
     cmd = ["yt-dlp", "-q", "--no-warnings", "--flat-playlist",
            "--playlist-end", "10", "--print", "url", url]
-    if _YT_PROXY:  # плейлисты — только YouTube
-        cmd += ["--proxy", _YT_PROXY]
+    if _yt_route():  # плейлисты — только YouTube
+        cmd += ["--proxy", _yt_route()]
     rc, out = await _run(cmd)
     urls = [l.strip() for l in out.decode("utf-8", "ignore").splitlines()
             if l.strip().startswith("http")]
